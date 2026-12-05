@@ -45,6 +45,15 @@ const STR = {
     rOffUntil: "wyłączone do {t}", rOffMidnight: "wyłączone do północy",
     rTurbo: "turbo do {t}°",
     rPreheat: "rozgrzewa na {t}", rNoSensor: "brak czujnika",
+    rFloorBlind: "grzeje według harmonogramu, bez czujnika",
+    stalled: "ma grzać, a temperatura nie rośnie od {m} min",
+    stalledShort: "nie grzeje?",
+    actHeating: "grzeje", actIdle: "bezczynna", actOff: "wyłączona",
+    acManual: "włączona ręcznie",
+    blindDuty: "na ślepo",
+    valveOpen: "zawór otwarty", valveShut: "zawór zamknięty",
+    gapShort: "głowica kłamie",
+    gap: "Głowica pokazuje o {d}° inną temperaturę niż czujnik w pokoju",
     floor: "Podłogówka",
     lockOn: "Blokada rodzicielska włączona — dotknij, żeby zdjąć",
     lockOff: "Blokada rodzicielska wyłączona — dotknij, żeby założyć",
@@ -52,6 +61,16 @@ const STR = {
     edLockHint: "Zwykle Klimat znajduje ją sam, jeśli głowica ją ma. " +
       "To pole przyda się tylko wtedy, gdy encja nazywa się nietypowo.",
     edFloor: "Ogrzewanie podłogowe (przełącznik)",
+    edValve: "Głowica jako zawór",
+    edValveHint: "Czujnik w głowicy siedzi nad grzejnikiem i mierzy jego ciepło, " +
+      "a nie pokoju — dlatego zawór potrafi się zamknąć, gdy w pokoju jest zimno. " +
+      "Po włączeniu tej opcji Klimat przestaje jej wierzyć: liczy wszystko ze " +
+      "ściennego czujnika, a głowicy każe tylko otworzyć albo zamknąć. " +
+      "Wymaga przypisanego czujnika temperatury.",
+    edFloorDuty: "Porcja grzania bez czujnika",
+    edFloorDutyHint: "Gdy pokój nie ma czujnika temperatury, podłogówka nie ma " +
+      "czego pilnować. Grzeje wtedy według harmonogramu przez tę część każdego " +
+      "cyklu — 50% to dwadzieścia minut grzania na czterdzieści przerwy.",
     edFloorHint: "Elektryczna podłogówka widziana w HA jako przełącznik. " +
       "Klimat sam pełni rolę termostatu: grzeje porcjami, żeby wylewka nie przestrzeliła, " +
       "i włącza z wyprzedzeniem, bo ciepło potrzebuje czasu, żeby dojść do powierzchni. " +
@@ -162,6 +181,15 @@ const STR = {
     rOffUntil: "off until {t}", rOffMidnight: "off until midnight",
     rTurbo: "turbo to {t}°",
     rPreheat: "warming up for {t}", rNoSensor: "no sensor",
+    rFloorBlind: "heating on schedule, no sensor",
+    stalled: "should be heating, but the temperature has not risen for {m} min",
+    stalledShort: "not heating?",
+    actHeating: "heating", actIdle: "idle", actOff: "off",
+    acManual: "switched on by hand",
+    blindDuty: "blind",
+    valveOpen: "valve open", valveShut: "valve shut",
+    gapShort: "head misreads",
+    gap: "The valve head reads {d}° away from the room sensor",
     floor: "Underfloor",
     lockOn: "Child lock on — tap to release",
     lockOff: "Child lock off — tap to engage",
@@ -169,6 +197,15 @@ const STR = {
     edLockHint: "Klimat normally finds it by itself when the valve has one. " +
       "This field only matters when the entity has an unusual name.",
     edFloor: "Underfloor heating (switch)",
+    edValve: "Use the head as a plain valve",
+    edValveHint: "A valve head measures the radiator, not the room, so it can " +
+      "close while the room is still cold. With this on, Klimat does the " +
+      "thermostat work from the wall sensor and only tells the head to open " +
+      "or shut. Needs a room temperature sensor.",
+    edFloorDuty: "Heating share without a sensor",
+    edFloorDutyHint: "With no room sensor there is nothing to regulate against. " +
+      "The floor then follows the schedule and heats for this share of every " +
+      "cycle — 50% means twenty minutes on, forty off.",
     edFloorHint: "Electric underfloor heating that appears in HA as a switch. " +
       "Klimat acts as the thermostat itself: it heats in portions so the slab does not " +
       "overshoot, and starts early, because the heat needs time to reach the surface. " +
@@ -549,6 +586,7 @@ const STYLES = `
 .led{width:6px;height:6px;border-radius:50%;background:var(--klimat-ink-3);flex:0 0 auto}
 .led.on{background:var(--klimat-warm)}
 .led.cool{background:var(--klimat-cool)}
+.led.idle{background:var(--klimat-ink-3);box-shadow:inset 0 0 0 1.5px var(--klimat-warm)}
 
 .soon{color:var(--klimat-ink-3);font-size:14px;padding:30px 4px;text-align:center}
 .ver{margin-top:14px;text-align:right;font-family:var(--klimat-mono);font-size:10px;color:var(--klimat-ink-3)}
@@ -866,7 +904,7 @@ class KlimatCard extends HTMLElement {
     ribbon.addEventListener("pointerdown", (ev) => {
       const room = this._config.rooms[idx];
       const s = this._readRoom(room, idx);
-      if (!s.primaryId && !s.floorId) return;
+      if (!s.primaryId && !s.floorId && !s.valveId) return;
       ev.preventDefault();
 
       const rect = ribbon.getBoundingClientRect();
@@ -949,6 +987,28 @@ class KlimatCard extends HTMLElement {
         now, set, mode,
       };
     }
+    // Głowica jako zawór — nastawa urządzenia to teraz "otwórz/zamknij",
+    // więc zadaną temperaturę pokoju trzyma dodatek, nie głowica.
+    if (r.valve && r.climate && r.sensor && this._season !== "lato") {
+      const e = H.states[r.climate];
+      const rn = r.name || this.t("room");
+      let now = NaN;
+      if (H.states[r.sensor]) now = num(H.states[r.sensor].state);
+      const set = (idx in this._localSet)
+        ? this._localSet[idx]
+        : num((this._targets || {})[rn]);
+      const open = !!(this._valve || {})[rn];
+      let mode = "idle";
+      if (!e || e.state === "unavailable" || e.state === "unknown") mode = "na";
+      else if (e.state !== "off" && open) mode = "heat";
+      return {
+        heat: e || null, ac: r.ac ? H.states[r.ac] : null,
+        primary: e || null, primaryId: null,
+        valveId: r.climate, valveOpen: open,
+        floorId: null, floor: {}, now, set, mode,
+      };
+    }
+
     const heat = r.climate ? H.states[r.climate] : null;
     const ac = r.ac ? H.states[r.ac] : null;
     const season = this._season;
@@ -998,6 +1058,7 @@ class KlimatCard extends HTMLElement {
       return v === "midnight" ? this.t("rMidnight") : this.t("rManual", { t: v });
     }
     if (raw === "no_sensor") return this.t("rNoSensor");
+    if (raw === "floor_blind") return this.t("rFloorBlind");
     if (raw.indexOf("preheat:") === 0) {
       return this.t("rPreheat", { t: raw.slice(8) });
     }
@@ -1130,28 +1191,63 @@ class KlimatCard extends HTMLElement {
 
   _renderDevices(wrap, r, s, low) {
     const bits = [];
+    const rn = r.name || this.t("room");
+
+    // "ma grzać, a jest zimno" — dodatek mierzy to u siebie i mówi wprost,
+    // zamiast zgadywać z zadanej temperatury
+    const bad = (this._health || {})[rn];
+    if (bad && bad.indexOf("sensor_gap:") === 0) {
+      const d = bad.slice(11);
+      bits.push({ k: this.t("gapShort"), v: d + "°",
+        led: "", muted: false, low: true, static: true,
+        title: this.t("gap", { d: d }) });
+    }
+    if (bad && bad.indexOf("stalled:") === 0) {
+      bits.push({ k: this.t("stalledShort"), v: bad.slice(8) + " min",
+        led: "", muted: false, low: true, static: true,
+        title: this.t("stalled", { m: bad.slice(8) }) });
+    }
+
     if (r.climate) {
       const e = s.heat;
       const on = e && e.state !== "off" && e.state !== "unavailable";
+      const act = e && e.attributes ? e.attributes.hvac_action : null;
       const valve = e && e.attributes ? e.attributes.valve_position : null;
-      const v = !e || e.state === "unavailable" ? this.t("missing")
-        : (e.state === "off" ? this.t("off") : (isFinite(num(valve)) ? Math.round(num(valve)) + "%" : this.t("on")));
-      bits.push({ k: r.climate_name || this.t("heating"), v, led: on ? "on" : "",
+      let v;
+      if (!e || e.state === "unavailable") v = this.t("missing");
+      else if (e.state === "off") v = this.t("off");
+      else if (s.valveId) v = s.valveOpen ? this.t("valveOpen") : this.t("valveShut");
+      else if (act === "heating") v = this.t("actHeating");
+      else if (act === "idle" || act === "off") v = this.t("actIdle");
+      else if (isFinite(num(valve))) v = Math.round(num(valve)) + "%";
+      else v = this.t("on");
+      bits.push({ k: r.climate_name || this.t("heating"), v,
+        led: (s.valveId ? s.valveOpen : act === "heating") ? "on" : (on ? "idle" : ""),
         muted: !e || e.state === "unavailable", id: r.climate, active: s.primaryId === r.climate });
     }
     if (r.ac) {
       const e = s.ac;
       const on = e && e.state !== "off" && e.state !== "unavailable";
-      const v = !e || e.state === "unavailable" ? this.t("missing") : (e.state === "off" ? this.t("off") : e.state);
+      const manual = (this._acInfo || {})[rn];
+      let v;
+      if (!e || e.state === "unavailable") v = this.t("missing");
+      else if (e.state === "off") v = this.t("off");
+      else {
+        const t = num(e.attributes ? e.attributes.temperature : NaN);
+        v = e.state + (isFinite(t) ? " " + fmt(t) + "°" : "");
+        if (manual) v += " · " + this.t("acManual");
+      }
       bits.push({ k: r.ac_name || this.t("ac"), v, led: on ? "cool" : "",
         muted: !e || e.state === "unavailable", id: r.ac, active: s.primaryId === r.ac });
     }
     if (r.heat_switch) {
       const e = this._hass.states[r.heat_switch];
       const on = e && e.state === "on";
-      const duty = num((s.floor || {}).duty);
-      const v = !e ? this.t("missing")
+      const info = s.floor || {};
+      const duty = num(info.duty);
+      let v = !e ? this.t("missing")
         : (isFinite(duty) ? Math.round(duty * 100) + "%" : (on ? this.t("on") : this.t("off")));
+      if (e && info.blind) v += " · " + this.t("blindDuty");
       bits.push({ k: this.t("floor"), v, led: on ? "on" : "",
         muted: !e, id: r.heat_switch, active: on });
     }
@@ -1178,7 +1274,7 @@ class KlimatCard extends HTMLElement {
     });
 
     const html = bits.map((b) =>
-      `<button class="chip${b.muted ? " muted" : ""}${b.active ? " active" : ""}${b.low ? " low" : ""}"${b.static ? " data-static" : ` data-entity="${b.id}"`}><i class="led ${b.led}"></i>${esc(b.k)} <b>${esc(String(b.v))}</b></button>`
+      `<button class="chip${b.muted ? " muted" : ""}${b.active ? " active" : ""}${b.low ? " low" : ""}"${b.title ? ` title="${esc(b.title)}"` : ""}${b.static ? " data-static" : ` data-entity="${b.id}"`}><i class="led ${b.led}"></i>${esc(b.k)} <b>${esc(String(b.v))}</b></button>`
     ).join("");
 
     if (wrap._html !== html) {
@@ -1305,7 +1401,7 @@ class KlimatCard extends HTMLElement {
         { entity_id: s.primaryId, temperature: value });
       return;
     }
-    if (s.floorId) {
+    if (s.floorId || s.valveId) {
       this._hass.connection
         .sendMessagePromise({
           type: "klimat/room/target", room: r.name || this.t("room"), temp: value,
@@ -1318,7 +1414,7 @@ class KlimatCard extends HTMLElement {
   _nudge(idx, dir) {
     const r = this._config.rooms[idx];
     const s = this._readRoom(r, idx);
-    if (!s.primaryId && !s.floorId) return;
+    if (!s.primaryId && !s.floorId && !s.valveId) return;
 
     const attrs = (s.primary && s.primary.attributes) || {};
     const step = num(attrs.target_temp_step) || this._config.step || 0.5;
@@ -1584,6 +1680,9 @@ class KlimatCard extends HTMLElement {
       this._canTurbo = (cfg && cfg.can_turbo) || [];
       this._targets = (cfg && cfg.targets) || {};
       this._floor = (cfg && cfg.floor) || {};
+      this._health = (cfg && cfg.health) || {};
+      this._acInfo = (cfg && cfg.ac_info) || {};
+      this._valve = (cfg && cfg.valve) || {};
       this._sched = this._mergeSched(cfg);
       this._schedErr = null;
       if (this._roomsDiffer(cfg)) this._saveSched();
@@ -1613,7 +1712,9 @@ class KlimatCard extends HTMLElement {
         heat: r.climate || null,
         cool: r.ac || null,
         sensor: r.sensor || null,
+        valve: !!r.valve,
         heat_switch: r.heat_switch || null,
+        floor_duty: r.floor_duty == null ? 50 : Number(r.floor_duty),
         window: r.window || null,
         days: prev && Array.isArray(prev.days) && prev.days.length === 7
           ? prev.days
@@ -1633,7 +1734,10 @@ class KlimatCard extends HTMLElement {
       return (t.heat || null) !== (r.heat || null)
         || (t.cool || null) !== (r.cool || null)
         || (t.sensor || null) !== (r.sensor || null)
+        || !!t.valve !== !!r.valve
         || (t.heat_switch || null) !== (r.heat_switch || null)
+        || Number(t.floor_duty == null ? 50 : t.floor_duty)
+           !== Number(r.floor_duty == null ? 50 : r.floor_duty)
         || (t.window || null) !== (r.window || null);
     });
   }
@@ -2312,9 +2416,17 @@ class KlimatCardEditor extends HTMLElement {
           <select data-k="climate">${this._opts(climates, r.climate, this.t("edNone"))}</select></div>
         <div class="f"><label class="lab">${esc(this.t("edAc"))}</label>
           <select data-k="ac">${this._opts(climates, r.ac, this.t("edNone"))}</select></div>
+        <div class="f"><label class="lab">
+            <input type="checkbox" data-b="valve"${r.valve ? " checked" : ""}>
+            ${esc(this.t("edValve"))}</label>
+          <p class="hintline">${esc(this.t("edValveHint"))}</p></div>
         <div class="f"><label class="lab">${esc(this.t("edFloor"))}</label>
           <select data-k="heat_switch">${this._opts(switches, r.heat_switch, this.t("edNone"))}</select>
           <p class="hintline">${esc(this.t("edFloorHint"))}</p></div>
+        <div class="f"><label class="lab">${esc(this.t("edFloorDuty"))}</label>
+          <input type="number" min="0" max="100" step="5" data-k="floor_duty"
+                 value="${r.floor_duty == null ? 50 : esc(String(r.floor_duty))}">
+          <p class="hintline">${esc(this.t("edFloorDutyHint"))}</p></div>
         <div class="f"><label class="lab">${esc(this.t("edSensor"))}</label>
           <select data-k="sensor">${this._opts(temps, r.sensor, this.t("edSensorNone"))}</select></div>
         <div class="f"><label class="lab">${esc(this.t("edEnergy"))}</label>
@@ -2426,10 +2538,19 @@ class KlimatCardEditor extends HTMLElement {
 
     sr.querySelectorAll(".room").forEach((box) => {
       const i = parseInt(box.dataset.room, 10);
+      box.querySelectorAll("[data-b]").forEach((f) => {
+        f.addEventListener("change", () => {
+          if (f.checked) c.rooms[i][f.dataset.b] = true;
+          else delete c.rooms[i][f.dataset.b];
+          this._emit();
+        });
+      });
       box.querySelectorAll("[data-k]").forEach((f) => {
         f.addEventListener(f.tagName === "SELECT" ? "change" : "input", () => {
           const k = f.dataset.k;
-          if (f.value) c.rooms[i][k] = f.value; else delete c.rooms[i][k];
+          // zero to też wartość — przy polach liczbowych nie kasujemy klucza
+          if (f.value !== "") c.rooms[i][k] = f.type === "number" ? Number(f.value) : f.value;
+          else delete c.rooms[i][k];
           this._emit();
         });
       });

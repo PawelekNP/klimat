@@ -28,7 +28,10 @@ from .const import (
     DOMAIN, STORAGE_KEY, STORAGE_VERSION, DEFAULT_DATA, TICK_SECONDS,
     TURBO_MAX_MIN, VERSION,
     FLOOR_CYCLE_MIN, FLOOR_SPAN, FLOOR_MIN_ON_MIN, FLOOR_DEFAULT_RATE,
-    FLOOR_MAX_LEAD_MIN, LEARN_STORAGE_KEY,
+    FLOOR_MAX_LEAD_MIN, FLOOR_BLIND_DUTY, LEARN_STORAGE_KEY,
+    TURBO_STOP_MARGIN, TURBO_OVERSHOOT, TURBO_FAN_MAX,
+    STALL_MIN_MINUTES, STALL_MIN_RISE, STALL_MIN_GAP, MANUAL_AC_MIN_MIN,
+    VALVE_OPEN_TEMP, VALVE_CLOSE_TEMP, VALVE_HYST, SENSOR_GAP_WARN,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,6 +67,15 @@ class KlimatData:
         # co pokazać na kafelku: zadana temperatura i stan podłogówki
         self.targets: dict[str, float] = {}
         self.floor: dict[str, dict[str, Any]] = {}
+        # "grzeje, a zimno": próbki do wykrycia, że nic nie rośnie
+        self._stall: dict[str, dict[str, Any]] = {}
+        # ostrzeżenia dla karty: {pokój: "stalled:42"}
+        self.health: dict[str, str] = {}
+        # głowice pracujące jako zwykły zawór: {pokój: True/False}
+        self.valve: dict[str, bool] = {}
+        # klimatyzacja włączona ręcznie poza Klimatem — zostawiamy ją w spokoju
+        self._ac_manual: dict[str, dict[str, Any]] = {}
+        self.ac_info: dict[str, dict[str, Any]] = {}
         # zmierzone tempo grzania pokojów — przeżywa restart HA
         self._learn_store: Store = Store(hass, STORAGE_VERSION, LEARN_STORAGE_KEY)
         self.learn: dict[str, Any] = {"rate": {}}
@@ -253,6 +265,11 @@ class KlimatData:
     def is_floor(room: dict) -> bool:
         return bool(room.get("heat_switch"))
 
+    @staticmethod
+    def is_valve(room: dict) -> bool:
+        """Głowica traktowana jak kurek — wymaga własnego czujnika w pokoju."""
+        return bool(room.get("valve") and room.get("heat") and room.get("sensor"))
+
     def heat_rate(self, name: str) -> float:
         """Ile stopni na godzinę ten pokój potrafi urosnąć — zmierzone u siebie."""
         try:
@@ -432,18 +449,26 @@ class KlimatData:
 
         temp, reason, _block = self.desired_for_room(room)
         measured = self.room_temp(room)
-        if measured is None:
-            self.reasons[name] = "no_sensor"
-            return
         if temp is None:
             return
 
-        self._learn_rate(name, measured, state.state == "on")
+        # Bez czujnika nie da się regulować do temperatury, ale da się grzać
+        # według harmonogramu stałą porcją — lepsze to niż nic. Pokój mówi
+        # wtedy wprost, że pracuje na ślepo.
+        blind = measured is None
+        if blind:
+            if reason in ("window", "away"):
+                duty_now = 0.0
+            else:
+                duty_now = self._blind_duty(room)
+        else:
+            self._learn_rate(name, measured, state.state == "on")
+            duty_now = self._duty(temp - measured)
 
         now = dt_util.utcnow()
         cycle = self._cycle.get(name)
         if cycle is None or (now - cycle["start"]).total_seconds() >= FLOOR_CYCLE_MIN * 60:
-            cycle = {"start": now, "duty": self._duty(temp - measured)}
+            cycle = {"start": now, "duty": duty_now}
             self._cycle[name] = cycle
 
         elapsed = (now - cycle["start"]).total_seconds() / 60
@@ -458,13 +483,22 @@ class KlimatData:
                 "switch", "turn_off", {"entity_id": switch}, blocking=False
             )
 
-        self.reasons[name] = reason
+        self.reasons[name] = "floor_blind" if blind else reason
         self.targets[name] = temp
         self.floor[name] = {
             "duty": round(cycle["duty"], 2),
             "on": want_on,
             "rate": round(self.heat_rate(name), 2),
+            "blind": blind,
         }
+
+    def _blind_duty(self, room: dict) -> float:
+        """Porcja grzania dla podłogówki bez czujnika — ustawiana w karcie."""
+        try:
+            value = float(room.get("floor_duty"))
+        except (TypeError, ValueError):
+            return FLOOR_BLIND_DUTY
+        return max(0.0, min(1.0, value / 100 if value > 1 else value))
 
     async def async_set_target(self, name: str, temp: float) -> None:
         """Ręczne zadanie temperatury w pokoju, który nie ma termostatu."""
@@ -527,8 +561,13 @@ class KlimatData:
         if goal is None or not cool:
             await self._stop_turbo(name, cool)
             return False
-        if measured is not None and measured >= goal - 0.1:
-            _LOGGER.debug("Klimat: turbo w %s — osiągnięto %.1f°C", name, measured)
+        # Klimatyzacja oddaje ciepło jeszcze po zgaszeniu, więc gasimy ją
+        # kawałek przed celem — inaczej pokój zawsze przestrzeliwuje.
+        if measured is not None and measured >= goal - TURBO_STOP_MARGIN:
+            _LOGGER.debug(
+                "Klimat: turbo w %s — %.1f°C przy celu %.1f°C, gaszę AC",
+                name, measured, goal,
+            )
             await self._stop_turbo(name, cool)
             return False
         if minutes >= TURBO_MAX_MIN:
@@ -553,7 +592,8 @@ class KlimatData:
                         )
                 await self._set_temp_if_needed(heat, state, goal)
 
-        # klimatyzacja w trybie grzania
+        # Klimatyzacja: grzanie, najmocniejszy bieg i nastawa ponad cel.
+        # Przy samej nastawie sprężarka zwalnia, a turbo ma dogrzać szybko.
         state = self.hass.states.get(cool)
         if state is not None and state.state not in ("unavailable", "unknown"):
             if state.state != "heat":
@@ -561,11 +601,43 @@ class KlimatData:
                     "climate", "set_hvac_mode",
                     {"entity_id": cool, "hvac_mode": "heat"}, blocking=False,
                 )
-            await self._set_temp_if_needed(cool, state, goal)
+            limit = state.attributes.get("max_temp")
+            push = goal + TURBO_OVERSHOOT
+            try:
+                if limit is not None:
+                    push = min(push, float(limit))
+            except (TypeError, ValueError):
+                pass
+            await self._set_temp_if_needed(cool, state, push)
+
+            if TURBO_FAN_MAX and not info.get("fan"):
+                fan = self._fan_max(state)
+                if fan:
+                    info["fan"] = fan
+                    _LOGGER.debug("Klimat: turbo w %s — wentylator na %s", name, fan)
+                    await self.hass.services.async_call(
+                        "climate", "set_fan_mode",
+                        {"entity_id": cool, "fan_mode": fan}, blocking=False,
+                    )
 
         self.reasons[name] = f"turbo:{goal:.1f}"
         self._applied.pop(name, None)
         return True
+
+    @staticmethod
+    def _fan_max(state) -> str | None:
+        """Najmocniejszy bieg wentylatora, jaki ta klimatyzacja oferuje."""
+        modes = [str(m) for m in (state.attributes.get("fan_modes") or [])]
+        if not modes:
+            return None
+        strong = ("turbo", "max", "highest", "strong", "powerful", "high", "5", "4")
+        for word in strong:
+            for mode in modes:
+                if word in mode.lower():
+                    return mode
+        weak = ("auto", "quiet", "silent", "low", "mute", "eco", "sleep")
+        usable = [m for m in modes if not any(w in m.lower() for w in weak)]
+        return usable[-1] if usable else None
 
     async def _set_temp_if_needed(self, entity: str, state, temp: float) -> None:
         current = state.attributes.get("temperature")
@@ -600,6 +672,178 @@ class KlimatData:
             await self._stop_turbo(name, (room or {}).get("cool"))
         await self.async_apply()
 
+    async def _run_valve(self, room: dict, name: str) -> None:
+        """Głowica jako zwykły zawór: termostatem jest Klimat, nie głowica.
+
+        Czujnik w głowicy siedzi tuż nad grzejnikiem i pokazuje jego ciepło,
+        a nie temperaturę pokoju — dlatego zawór potrafi się zamknąć, gdy
+        w pokoju jest zimno. Tutaj głowica dostaje tylko dwie wartości:
+        otwórz albo zamknij, a decyzję podejmuje ścienny czujnik.
+        """
+        heat = room["heat"]
+        state = self.hass.states.get(heat)
+        if state is None or state.state in ("unavailable", "unknown"):
+            return
+
+        temp, reason, block_key = self.desired_for_room(room)
+        measured = self.room_temp(room)
+        if measured is None:
+            self.reasons[name] = "no_sensor"
+            return
+        if temp is None:
+            return
+
+        # ręczne wyłączenie głowicy respektujemy tak samo jak wszędzie indziej
+        if state.state == "off":
+            wake = self.data.get("rules", {}).get("wake_devices", {}).get("enabled", True)
+            off_since = self._off_block.setdefault(name, block_key)
+            if not wake or reason != "schedule" or off_since == block_key:
+                self.reasons[name] = (
+                    "off_manual" if not wake or reason != "schedule"
+                    else self._until_label(name, "off")
+                )
+                self.valve.pop(name, None)
+                return
+            mode = self.wake_mode(room, state)
+            if mode:
+                self._off_block.pop(name, None)
+                await self.hass.services.async_call(
+                    "climate", "set_hvac_mode",
+                    {"entity_id": heat, "hvac_mode": mode}, blocking=False,
+                )
+        else:
+            self._off_block.pop(name, None)
+
+        # histereza, żeby zawór nie chodził w kółko przy samej nastawie
+        was_open = self.valve.get(name, False)
+        if measured <= temp - VALVE_HYST:
+            want_open = True
+        elif measured >= temp + VALVE_HYST:
+            want_open = False
+        else:
+            want_open = was_open
+
+        self.valve[name] = want_open
+        self.reasons[name] = reason
+        self.targets[name] = temp
+        self._check_valve_gap(name, room, state, measured)
+
+        wanted = VALVE_OPEN_TEMP if want_open else VALVE_CLOSE_TEMP
+        await self._set_temp_if_needed(heat, state, self._clamp(state, wanted))
+
+    @staticmethod
+    def _clamp(state, temp: float) -> float:
+        """Nastawa przycięta do zakresu, jaki zgłasza urządzenie."""
+        for key, pick in (("min_temp", max), ("max_temp", min)):
+            try:
+                limit = state.attributes.get(key)
+                if limit is not None:
+                    temp = pick(temp, float(limit))
+            except (TypeError, ValueError):
+                pass
+        return temp
+
+    def _check_valve_gap(self, name: str, room: dict, state, measured: float) -> None:
+        """Mówi wprost, że głowica mierzy co innego niż czujnik w pokoju."""
+        try:
+            own = float(state.attributes.get("current_temperature"))
+        except (TypeError, ValueError):
+            return
+        gap = own - measured
+        if abs(gap) >= SENSOR_GAP_WARN:
+            self.health[name] = f"sensor_gap:{gap:+.1f}"
+            _LOGGER.warning(
+                "Klimat: %s — głowica pokazuje %.1f°C, czujnik w pokoju %.1f°C",
+                name, own, measured,
+            )
+        elif (self.health.get(name) or "").startswith("sensor_gap:"):
+            self.health.pop(name, None)
+
+    async def _handle_conflict(self, room: dict, name: str, block_key: str) -> None:
+        """Pilnuje, żeby grzejnik i klimatyzacja nie walczyły — ale z wyjątkiem.
+
+        Klimat sam nigdy nie włącza urządzenia pobocznego, więc jeśli ono
+        pracuje, zrobił to człowiek. Gaszenie mu tego pod ręką jest wredne,
+        więc zostawiamy je do końca bloku harmonogramu, a przez pierwszą
+        godzinę w każdym razie. Kafelek pokazuje przez ten czas, co robi.
+        """
+        other = self.other_entity(room)
+        self.ac_info.pop(name, None)
+        if not other:
+            self._ac_manual.pop(name, None)
+            return
+
+        state = self.hass.states.get(other)
+        if state is None or state.state in ("off", "unavailable", "unknown"):
+            self._ac_manual.pop(name, None)
+            return
+
+        now = dt_util.utcnow()
+        rec = self._ac_manual.get(name)
+        if rec is None:
+            rec = {
+                "block": block_key,
+                "until": now + timedelta(minutes=MANUAL_AC_MIN_MIN),
+            }
+            self._ac_manual[name] = rec
+            _LOGGER.debug("Klimat: %s włączone ręcznie w %s — zostawiam", other, name)
+
+        if rec["block"] == block_key or now < rec["until"]:
+            self.ac_info[name] = {
+                "entity": other,
+                "mode": state.state,
+                "action": state.attributes.get("hvac_action"),
+                "temp": state.attributes.get("temperature"),
+            }
+            return
+
+        _LOGGER.debug("Klimat: wyłączam %s (konflikt w %s)", other, name)
+        self._ac_manual.pop(name, None)
+        await self.hass.services.async_call(
+            "climate", "set_hvac_mode",
+            {"entity_id": other, "hvac_mode": "off"},
+            blocking=False,
+        )
+
+    def _check_stall(self, name: str, room: dict, target: float, state) -> None:
+        """Mówi wprost, że pokój ma grzać, a temperatura nie drgnęła.
+
+        To odpowiedź na "panel pisze grzanie, a kaloryfer zimny": zamiast
+        zgadywać po zadanej temperaturze, patrzymy, czy pokój faktycznie
+        się nagrzewa.
+        """
+        measured = self.room_temp(room)
+        if measured is None or self._is_summer() or state.state == "off":
+            self._stall.pop(name, None)
+            self.health.pop(name, None)
+            return
+        if target - measured < STALL_MIN_GAP:
+            self._stall.pop(name, None)
+            self.health.pop(name, None)
+            return
+
+        now = dt_util.utcnow()
+        rec = self._stall.get(name)
+        if rec is None or abs(rec["target"] - target) > 0.05:
+            self._stall[name] = {"t": now, "temp": measured, "target": target}
+            self.health.pop(name, None)
+            return
+
+        if measured - rec["temp"] >= STALL_MIN_RISE:
+            self._stall[name] = {"t": now, "temp": measured, "target": target}
+            self.health.pop(name, None)
+            return
+
+        minutes = (now - rec["t"]).total_seconds() / 60
+        if minutes < STALL_MIN_MINUTES:
+            return
+
+        self.health[name] = f"stalled:{int(minutes)}"
+        _LOGGER.warning(
+            "Klimat: %s ma grzać do %.1f°C, ale od %d min stoi na %.1f°C",
+            name, target, int(minutes), measured,
+        )
+
     async def async_apply(self) -> None:
         if not self.data.get("enabled", True):
             return
@@ -614,6 +858,16 @@ class KlimatData:
                 await self._run_floor(room, name)
                 continue
 
+            # głowica jako zawór — też własna ścieżka, bo nastawa nie jest celem
+            if self.is_valve(room) and not self._is_summer() and name not in self._turbo:
+                if no_conflict:
+                    _t, _r, block_key = self.desired_for_room(room)
+                    await self._handle_conflict(room, name, block_key)
+                else:
+                    self.ac_info.pop(name, None)
+                await self._run_valve(room, name)
+                continue
+
             target = self.target_entity(room)
             if not target:
                 continue
@@ -622,20 +876,15 @@ class KlimatData:
             if name in self._turbo and await self._run_turbo(room, name):
                 continue
 
-            # jedno urządzenie na pokój — drugie gasimy, żeby nie walczyły
-            if no_conflict:
-                other = self.other_entity(room)
-                if other:
-                    o_state = self.hass.states.get(other)
-                    if o_state and o_state.state not in ("off", "unavailable", "unknown"):
-                        _LOGGER.debug("Klimat: wyłączam %s (konflikt w %s)", other, name)
-                        await self.hass.services.async_call(
-                            "climate", "set_hvac_mode",
-                            {"entity_id": other, "hvac_mode": "off"},
-                            blocking=False,
-                        )
-
             temp, reason, block_key = self.desired_for_room(room)
+
+            # jedno urządzenie na pokój — ale nie gasimy tego, co ktoś przed
+            # chwilą włączył własną ręką
+            if no_conflict:
+                await self._handle_conflict(room, name, block_key)
+            else:
+                self.ac_info.pop(name, None)
+
             if temp is None:
                 continue
 
@@ -673,6 +922,8 @@ class KlimatData:
                 )
             else:
                 self._off_block.pop(name, None)
+
+            self._check_stall(name, room, temp, state)
 
             current = state.attributes.get("temperature")
             prev = self._applied.get(name) or {}
@@ -778,6 +1029,9 @@ def ws_get_config(hass: HomeAssistant, connection, msg) -> None:
     result["turbo"] = {k: v.get("temp") for k, v in store._turbo.items()}
     result["targets"] = store.targets
     result["floor"] = store.floor
+    result["health"] = store.health
+    result["ac_info"] = store.ac_info
+    result["valve"] = store.valve
     result["can_turbo"] = [
         (r.get("name") or "?") for r in store.data.get("rooms", []) if store.can_turbo(r)
     ]
