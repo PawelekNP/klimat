@@ -1,10 +1,10 @@
 /*!
  * Klimat Card — ogrzewanie i chłodzenie w Home Assistancie.
  * Klimat Card — heating and cooling for Home Assistant.
- * v1.4.0 — MIT
+ * v1.5.1 — MIT
  */
 
-const VERSION = "1.4.0";
+const VERSION = "1.5.1";
 
 /* ================= tłumaczenia / translations ================= */
 
@@ -908,7 +908,7 @@ class KlimatCard extends HTMLElement {
       ev.preventDefault();
 
       const rect = ribbon.getBoundingClientRect();
-      const attrs = (s.primary && s.primary.attributes) || {};
+      const attrs = (s.valveId ? {} : (s.primary && s.primary.attributes)) || {};
       const step = num(attrs.target_temp_step) || this._config.step || 0.5;
       const lo = isFinite(num(attrs.min_temp)) ? num(attrs.min_temp) : RMIN;
       const hi = isFinite(num(attrs.max_temp)) ? num(attrs.max_temp) : RMAX;
@@ -1157,7 +1157,9 @@ class KlimatCard extends HTMLElement {
       mark.style.left = pctPos(s.now) + "%";
       mark.style.visibility = isFinite(s.now) ? "visible" : "hidden";
 
-      el.querySelectorAll(".step").forEach((b) => { b.disabled = !(s.primaryId || s.floorId); });
+      el.querySelectorAll(".step").forEach((b) => {
+        b.disabled = !(s.primaryId || s.floorId || s.valveId);
+      });
 
       const winState = r.window ? this._hass.states[r.window] : null;
       const winOpen = !!(winState && winState.state === "on");
@@ -1416,10 +1418,11 @@ class KlimatCard extends HTMLElement {
     const s = this._readRoom(r, idx);
     if (!s.primaryId && !s.floorId && !s.valveId) return;
 
-    const attrs = (s.primary && s.primary.attributes) || {};
+    const attrs = (s.valveId ? {} : (s.primary && s.primary.attributes)) || {};
     const step = num(attrs.target_temp_step) || this._config.step || 0.5;
-    const min = s.floorId ? 10 : num(attrs.min_temp);
-    const max = s.floorId ? 30 : num(attrs.max_temp);
+    const roomScale = s.floorId || s.valveId;
+    const min = roomScale ? 10 : num(attrs.min_temp);
+    const max = roomScale ? 30 : num(attrs.max_temp);
     const base = isFinite(s.set) ? s.set : (isFinite(s.now) ? s.now : 20);
     let next = base + dir * step;
     if (isFinite(min)) next = Math.max(min, next);
