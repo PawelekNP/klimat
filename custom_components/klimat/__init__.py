@@ -17,6 +17,7 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_track_time_interval, async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -999,6 +1000,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         websocket_api.async_register_command(hass, ws_set_target)
         hass.data[DOMAIN]["ws_registered"] = True
 
+    if not hass.data[DOMAIN].get("services_registered"):
+        _register_services(hass)
+        hass.data[DOMAIN]["services_registered"] = True
+
     await data.async_apply()
     return True
 
@@ -1126,3 +1131,113 @@ async def ws_apply_now(hass: HomeAssistant, connection, msg) -> None:
         return
     await store.async_apply()
     connection.send_result(msg["id"], {"ok": True})
+
+
+# ---------- Akcje (usługi) ----------
+#
+# To samo, co karta robi po websockecie, ale dostępne dla automatyzacji,
+# skryptów i komend głosowych Assist.
+
+SERVICE_TURBO = "turbo"
+SERVICE_TURBO_STOP = "turbo_stop"
+SERVICE_SET_TARGET = "set_target"
+SERVICE_RESUME = "resume"
+SERVICE_APPLY = "apply"
+
+SCHEMA_ROOM = vol.Schema({vol.Required("room"): cv.string})
+SCHEMA_TURBO = vol.Schema(
+    {
+        vol.Required("room"): cv.string,
+        vol.Optional("temperature", default=22.0): vol.Coerce(float),
+    }
+)
+SCHEMA_TARGET = vol.Schema(
+    {
+        vol.Required("room"): cv.string,
+        vol.Required("temperature"): vol.Coerce(float),
+    }
+)
+
+
+def _resolve_room(store: KlimatData, text: str) -> str | None:
+    """Znajduje pokój po nazwie, wybaczając wielkość liter i polską odmianę.
+
+    Dzięki temu „salonie" czy „sypialni" z komendy głosowej trafiają
+    w pokoje nazwane „Salon" i „Sypialnia".
+    """
+    names = [(r.get("name") or "?") for r in store.data.get("rooms", [])]
+    want = (text or "").strip()
+    if not names or not want:
+        return None
+
+    for n in names:
+        if n == want:
+            return n
+
+    low = want.lower()
+    for n in names:
+        if n.lower() == low:
+            return n
+
+    for size in (4, 3):
+        stem = low[:size]
+        if len(stem) < size:
+            continue
+        for n in names:
+            nl = n.lower()
+            if nl.startswith(stem) or low.startswith(nl[:size]):
+                return n
+    return None
+
+
+def _need(hass: HomeAssistant, room: str) -> tuple[KlimatData, str]:
+    store = _store(hass)
+    if store is None:
+        raise HomeAssistantError("Dodatek Klimat nie jest uruchomiony.")
+    name = _resolve_room(store, room)
+    if name is None:
+        known = ", ".join((r.get("name") or "?") for r in store.data.get("rooms", []))
+        raise HomeAssistantError(
+            f"Klimat nie zna pokoju {room}. Znane pokoje: {known or 'brak'}."
+        )
+    return store, name
+
+
+def _register_services(hass: HomeAssistant) -> None:
+    async def handle_turbo(call) -> None:
+        store, name = _need(hass, call.data["room"])
+        room = next(
+            (r for r in store.data.get("rooms", []) if (r.get("name") or "?") == name), None
+        )
+        if room is not None and not store.can_turbo(room):
+            raise HomeAssistantError(
+                f"Pokoj {name} nie ma pary grzejnik plus klimatyzacja grzejaca, "
+                "więc turbo tam nie zadziała."
+            )
+        temp = float(call.data["temperature"])
+        _LOGGER.info("Klimat: turbo w %s do %.1f stopnia", name, temp)
+        await store.async_start_turbo(name, temp)
+
+    async def handle_turbo_stop(call) -> None:
+        store, name = _need(hass, call.data["room"])
+        await store.async_stop_turbo(name)
+
+    async def handle_set_target(call) -> None:
+        store, name = _need(hass, call.data["room"])
+        await store.async_set_target(name, float(call.data["temperature"]))
+
+    async def handle_resume(call) -> None:
+        store, name = _need(hass, call.data["room"])
+        await store.async_resume(name)
+
+    async def handle_apply(_call) -> None:
+        store = _store(hass)
+        if store is None:
+            raise HomeAssistantError("Dodatek Klimat nie jest uruchomiony.")
+        await store.async_apply()
+
+    hass.services.async_register(DOMAIN, SERVICE_TURBO, handle_turbo, schema=SCHEMA_TURBO)
+    hass.services.async_register(DOMAIN, SERVICE_TURBO_STOP, handle_turbo_stop, schema=SCHEMA_ROOM)
+    hass.services.async_register(DOMAIN, SERVICE_SET_TARGET, handle_set_target, schema=SCHEMA_TARGET)
+    hass.services.async_register(DOMAIN, SERVICE_RESUME, handle_resume, schema=SCHEMA_ROOM)
+    hass.services.async_register(DOMAIN, SERVICE_APPLY, handle_apply)

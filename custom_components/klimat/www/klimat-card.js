@@ -4,7 +4,7 @@
  * v1.5.1 — MIT
  */
 
-const VERSION = "1.5.1";
+const VERSION = "1.6.0";
 
 /* ================= tłumaczenia / translations ================= */
 

@@ -1,0 +1,83 @@
+turbo:
+  name: Turbo
+  description: >-
+    Grzejnik i klimatyzacja grzeją razem, aż pokój osiągnie zadaną temperaturę.
+    Potem klimatyzacja gaśnie, a pokój wraca pod harmonogram.
+  fields:
+    room:
+      name: Pokój
+      description: >-
+        Nazwa pokoju z panelu Klimat. Wielkość liter i polska odmiana nie mają
+        znaczenia, więc „salonie" trafi w pokój „Salon".
+      required: true
+      example: Salon
+      selector:
+        text:
+    temperature:
+      name: Temperatura
+      description: Temperatura docelowa w stopniach Celsjusza.
+      required: false
+      default: 22
+      example: 22
+      selector:
+        number:
+          min: 10
+          max: 30
+          step: 0.5
+          unit_of_measurement: "°C"
+
+turbo_stop:
+  name: Zatrzymaj turbo
+  description: Gasi klimatyzację i oddaje pokój harmonogramowi.
+  fields:
+    room:
+      name: Pokój
+      description: Nazwa pokoju z panelu Klimat.
+      required: true
+      example: Salon
+      selector:
+        text:
+
+set_target:
+  name: Ustaw temperaturę
+  description: >-
+    Ręcznie zadaje temperaturę w pokoju, nadpisując harmonogram do końca
+    bieżącego bloku.
+  fields:
+    room:
+      name: Pokój
+      description: Nazwa pokoju z panelu Klimat.
+      required: true
+      example: Sypialnia
+      selector:
+        text:
+    temperature:
+      name: Temperatura
+      description: Temperatura docelowa w stopniach Celsjusza.
+      required: true
+      example: 21
+      selector:
+        number:
+          min: 10
+          max: 30
+          step: 0.5
+          unit_of_measurement: "°C"
+
+resume:
+  name: Wróć do harmonogramu
+  description: >-
+    Anuluje ręczne nadpisanie i ewentualne turbo, oddając pokój harmonogramowi.
+  fields:
+    room:
+      name: Pokój
+      description: Nazwa pokoju z panelu Klimat.
+      required: true
+      example: Salon
+      selector:
+        text:
+
+apply:
+  name: Przelicz teraz
+  description: >-
+    Wymusza natychmiastowe przeliczenie i wysłanie nastaw do wszystkich
+    urządzeń, nie czekając na kolejny cykl.
