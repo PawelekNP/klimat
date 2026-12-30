@@ -81,3 +81,29 @@ apply:
   description: >-
     Wymusza natychmiastowe przeliczenie i wysłanie nastaw do wszystkich
     urządzeń, nie czekając na kolejny cykl.
+
+nudge:
+  name: Zmień temperaturę o krok
+  description: >-
+    Podnosi lub obniża temperaturę zadaną w pokoju o podany krok. Aktualną
+    wartość liczy sam dodatek, więc szybkie klikanie nie gubi kroków.
+  fields:
+    room:
+      name: Pokój
+      description: Nazwa pokoju z panelu Klimat.
+      required: true
+      example: Sypialnia
+      selector:
+        text:
+    delta:
+      name: Krok
+      description: O ile stopni zmienić (ujemne obniża).
+      required: false
+      example: 0.5
+      default: 0.5
+      selector:
+        number:
+          min: -5
+          max: 5
+          step: 0.5
+          mode: box

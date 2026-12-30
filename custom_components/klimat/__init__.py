@@ -1154,6 +1154,7 @@ async def ws_apply_now(hass: HomeAssistant, connection, msg) -> None:
 SERVICE_TURBO = "turbo"
 SERVICE_TURBO_STOP = "turbo_stop"
 SERVICE_SET_TARGET = "set_target"
+SERVICE_NUDGE = "nudge"
 SERVICE_RESUME = "resume"
 SERVICE_APPLY = "apply"
 
@@ -1168,6 +1169,12 @@ SCHEMA_TARGET = vol.Schema(
     {
         vol.Required("room"): cv.string,
         vol.Required("temperature"): vol.Coerce(float),
+    }
+)
+SCHEMA_NUDGE = vol.Schema(
+    {
+        vol.Required("room"): cv.string,
+        vol.Optional("delta", default=0.5): vol.Coerce(float),
     }
 )
 
@@ -1239,6 +1246,30 @@ def _register_services(hass: HomeAssistant) -> None:
         store, name = _need(hass, call.data["room"])
         await store.async_set_target(name, float(call.data["temperature"]))
 
+    async def handle_nudge(call) -> None:
+        """Podnosi lub obniża nastawę o zadany krok.
+
+        Panel nie musi znać aktualnej wartości — liczy ją dodatek. Dzięki temu
+        szybkie klikanie w plus nie gubi kroków, nawet gdy karta pokazuje
+        jeszcze poprzednią liczbę.
+        """
+        store, name = _need(hass, call.data["room"])
+        delta = float(call.data.get("delta", 0.5))
+        current = store.targets.get(name)
+        if current is None:
+            room = next(
+                (r for r in store.data.get("rooms", []) if (r.get("name") or "?") == name),
+                None,
+            )
+            if room is not None:
+                current, _reason, _block = store.desired_for_room(room)
+        if current is None:
+            raise HomeAssistantError(f"Klimat nie zna jeszcze nastawy dla pokoju {name}.")
+        nowa = round((float(current) + delta) * 2) / 2
+        nowa = max(10.0, min(30.0, nowa))
+        _LOGGER.info("Klimat: %s %+.1f stopnia -> %.1f", name, delta, nowa)
+        await store.async_set_target(name, nowa)
+
     async def handle_resume(call) -> None:
         store, name = _need(hass, call.data["room"])
         await store.async_resume(name)
@@ -1252,5 +1283,6 @@ def _register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_TURBO, handle_turbo, schema=SCHEMA_TURBO)
     hass.services.async_register(DOMAIN, SERVICE_TURBO_STOP, handle_turbo_stop, schema=SCHEMA_ROOM)
     hass.services.async_register(DOMAIN, SERVICE_SET_TARGET, handle_set_target, schema=SCHEMA_TARGET)
+    hass.services.async_register(DOMAIN, SERVICE_NUDGE, handle_nudge, schema=SCHEMA_NUDGE)
     hass.services.async_register(DOMAIN, SERVICE_RESUME, handle_resume, schema=SCHEMA_ROOM)
     hass.services.async_register(DOMAIN, SERVICE_APPLY, handle_apply)
