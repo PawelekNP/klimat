@@ -19,6 +19,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval, async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.components import websocket_api
@@ -32,12 +33,16 @@ from .const import (
     FLOOR_MAX_LEAD_MIN, FLOOR_BLIND_DUTY, LEARN_STORAGE_KEY,
     TURBO_STOP_MARGIN, TURBO_OVERSHOOT, TURBO_FAN_MAX,
     STALL_MIN_MINUTES, STALL_MIN_RISE, STALL_MIN_GAP, MANUAL_AC_MIN_MIN,
+    SIGNAL_UPDATE,
     VALVE_OPEN_TEMP, VALVE_CLOSE_TEMP, VALVE_HYST, SENSOR_GAP_WARN,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+# encje wystawiane na zewnątrz: temperatura zadana i stan każdego pokoju
+PLATFORMS: list[str] = ["sensor"]
 
 
 class KlimatData:
@@ -846,6 +851,11 @@ class KlimatData:
         )
 
     async def async_apply(self) -> None:
+        """Przelicza nastawy i od razu odświeża encje — bez czekania na odpytanie."""
+        await self._async_apply_inner()
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+
+    async def _async_apply_inner(self) -> None:
         if not self.data.get("enabled", True):
             return
 
@@ -1005,14 +1015,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN]["services_registered"] = True
 
     await data.async_apply()
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     store: KlimatData | None = hass.data.get(DOMAIN, {}).get("data")
     if store:
         store.stop()
-    return True
+    return unloaded
 
 
 # ---------- WebSocket API ----------

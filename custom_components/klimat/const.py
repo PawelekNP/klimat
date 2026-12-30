@@ -4,6 +4,9 @@ DOMAIN = "klimat"
 STORAGE_KEY = "klimat.config"
 STORAGE_VERSION = 1
 
+# sygnał odświeżenia encji po każdym przeliczeniu nastaw
+SIGNAL_UPDATE = "klimat_updated"
+
 # co ile sekund sprawdzamy, czy trzeba zmienić temperaturę
 TICK_SECONDS = 60
 
@@ -33,7 +36,7 @@ DEFAULT_DATA = {
 }
 
 # wersja używana do odświeżania adresu karty (omija pamięć podręczną przeglądarki)
-VERSION = "1.6.0"
+VERSION = "1.7.2"
 
 # po tylu minutach turbo gasi się samo, choćby cel był nieosiągalny
 TURBO_MAX_MIN = 120
